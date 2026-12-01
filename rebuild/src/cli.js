@@ -65,7 +65,7 @@ async function main() {
       to: requireOption(options, "to"),
       outputRoot: path.resolve(requireOption(options, "output")),
       maxMeetings: options["max-meetings"] ? integerOption(options, "max-meetings") : undefined,
-      apiDelayMs: options["api-delay-ms"] ? integerOption(options, "api-delay-ms") : 250,
+      apiDelayMs: options["api-delay-ms"] ? integerOption(options, "api-delay-ms") : 1_000,
       headless: !booleanOption(options, "headed")
     });
     console.log(JSON.stringify(result, null, 2));

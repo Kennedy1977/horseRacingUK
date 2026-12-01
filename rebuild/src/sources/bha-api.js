@@ -163,23 +163,42 @@ export function normalizeApiRace({ fixture, race, results, rawPath, collectedAt,
   };
 }
 
-async function apiGet(page, url, apiDelayMs) {
-  const response = await page.evaluate(async (requestUrl) => {
-    const injector = window.angular?.element(document.body)?.injector();
-    if (!injector) throw new Error("BHA Angular client is not available");
-    const http = injector.get("$http");
-    try {
-      const result = await http.get(requestUrl);
-      return { status: result.status, data: result.data };
-    } catch (error) {
-      return { status: error.status, data: error.data, message: error.message };
+async function apiGet(page, url, apiDelayMs, attempts = 6) {
+  let response;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    response = await page.evaluate(async (requestUrl) => {
+      const injector = window.angular?.element(document.body)?.injector();
+      if (!injector) throw new Error("BHA Angular client is not available");
+      const http = injector.get("$http");
+      try {
+        const result = await http.get(requestUrl);
+        return { status: result.status, data: result.data };
+      } catch (error) {
+        return {
+          status: error.status,
+          data: error.data,
+          message: error.message,
+          retryAfter: typeof error.headers === "function" ? error.headers("retry-after") : null
+        };
+      }
+    }, url);
+
+    if (response.status === 200 && response.data?.success !== false) {
+      await sleep(apiDelayMs);
+      return response.data;
     }
-  }, url);
-  await sleep(apiDelayMs);
-  if (response.status !== 200 || response.data?.success === false) {
-    throw new Error(`BHA API ${response.status} for ${url}: ${response.data?.error ?? response.message ?? "request failed"}`);
+
+    const retryable = response.status === 429 || response.status >= 500;
+    if (!retryable || attempt === attempts) break;
+    const retryAfterMs = Number.parseInt(response.retryAfter, 10) * 1_000;
+    const backoffMs = Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? retryAfterMs
+      : Math.min(60_000, 10_000 * (2 ** (attempt - 1)));
+    console.warn(`[BHA] API ${response.status}; retrying in ${Math.round(backoffMs / 1_000)}s (${attempt}/${attempts})`);
+    await sleep(backoffMs);
   }
-  return response.data;
+
+  throw new Error(`BHA API ${response?.status} for ${url}: ${response?.data?.error ?? response?.message ?? "request failed"}`);
 }
 
 async function listMonthFixtures(page, year, month, apiDelayMs) {
@@ -196,11 +215,11 @@ async function listMonthFixtures(page, year, month, apiDelayMs) {
   }
 }
 
-export async function backfillBhaApi({ from, to, outputRoot, apiDelayMs = 250, headless = true, maxMeetings }) {
+export async function backfillBhaApi({ from, to, outputRoot, apiDelayMs = 1_000, headless = true, maxMeetings }) {
   validateDate(from, "--from");
   validateDate(to, "--to");
   if (from > to) throw new Error("--from cannot be after --to");
-  if (apiDelayMs < 250) throw new Error("--api-delay-ms cannot be below 250");
+  if (apiDelayMs < 1_000) throw new Error("--api-delay-ms cannot be below 1000; sustained faster runs trigger the source rate limit");
 
   const outputPath = path.join(outputRoot, "normalized", "races.jsonl");
   const journalPath = path.join(outputRoot, "checkpoints", "bha-api.jsonl");
