@@ -3,6 +3,7 @@ import path from "node:path";
 import { parseArgs, requireOption, integerOption, booleanOption } from "./core/args.js";
 import { importLegacyBha } from "./importers/legacy-bha.js";
 import { scrapeBha } from "./sources/bha-browser.js";
+import { backfillBhaApi } from "./sources/bha-api.js";
 import { enrichWeather } from "./sources/open-meteo.js";
 import { validateDataset } from "./core/validate.js";
 
@@ -12,6 +13,7 @@ UK racing historical data collector
 Commands:
   import-legacy --input DIR --output DIR
   scrape-bha --from YYYY-MM-DD --to YYYY-MM-DD --output DIR --confirm-authorised-use [--max-meetings N] [--crawl-delay-ms N]
+  backfill-bha --from YYYY-MM-DD --to YYYY-MM-DD --output DIR --confirm-authorised-use [--max-meetings N] [--api-delay-ms N]
   enrich-weather --input FILE --output FILE --coordinates FILE [--root DIR]
   validate --input FILE [--report FILE]
 
@@ -48,6 +50,22 @@ async function main() {
       outputRoot: path.resolve(requireOption(options, "output")),
       maxMeetings: options["max-meetings"] ? integerOption(options, "max-meetings") : undefined,
       crawlDelayMs,
+      headless: !booleanOption(options, "headed")
+    });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (command === "backfill-bha") {
+    if (!booleanOption(options, "confirm-authorised-use")) {
+      throw new Error("Refusing BHA collection without --confirm-authorised-use. Review the current source terms first.");
+    }
+    const result = await backfillBhaApi({
+      from: requireOption(options, "from"),
+      to: requireOption(options, "to"),
+      outputRoot: path.resolve(requireOption(options, "output")),
+      maxMeetings: options["max-meetings"] ? integerOption(options, "max-meetings") : undefined,
+      apiDelayMs: options["api-delay-ms"] ? integerOption(options, "api-delay-ms") : 250,
       headless: !booleanOption(options, "headed")
     });
     console.log(JSON.stringify(result, null, 2));

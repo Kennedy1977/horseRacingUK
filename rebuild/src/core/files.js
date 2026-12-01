@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 export async function ensureDirectory(directory) {
@@ -56,6 +56,17 @@ export async function writeJsonlAtomic(filePath, records) {
   const body = ordered.map((record) => JSON.stringify(record)).join("\n");
   await writeFile(tempPath, body ? `${body}\n` : "", "utf8");
   await rename(tempPath, filePath);
+}
+
+export async function appendJsonl(filePath, records) {
+  if (!records.length) return;
+  await ensureDirectory(path.dirname(filePath));
+  await appendFile(filePath, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`, "utf8");
+}
+
+export async function clearFile(filePath) {
+  await ensureDirectory(path.dirname(filePath));
+  await writeFile(filePath, "", "utf8");
 }
 
 export async function upsertJsonl(filePath, incoming) {

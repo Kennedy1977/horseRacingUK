@@ -57,6 +57,18 @@ node src/cli.js scrape-bha \
 
 Remove `--max-meetings` only after checking the raw and normalized output from a small run. The collector reuses one browser, retries transient navigation failures, saves the rendered HTML and captures structured BHA frontend responses without embedding the site's frontend credential.
 
+For a sustained historical update, use the resumable structured-feed collector. It obtains the public frontend session through the BHA results page, preserves a raw JSON bundle per fixture, and journals every completed fixture before updating the canonical file at each month boundary:
+
+```bash
+node src/cli.js backfill-bha \
+  --from 2012-01-01 \
+  --to 2026-11-30 \
+  --output ./var \
+  --confirm-authorised-use
+```
+
+Reruns skip records already collected by this command. Records that originated in the legacy archive keep the same stable IDs and are upgraded in place, with legacy-only fields retained when the current feed does not expose an equivalent.
+
 ## Add historical weather
 
 Course coordinates are deliberately configuration data so every location can be reviewed. Extend `config/course-coordinates.json`, then run:
@@ -75,6 +87,7 @@ Weather is fetched once per course/date and cached. If a course has no coordinat
 ```text
 import-legacy   Normalize the repository's existing `_completed_data` archive
 scrape-bha      Collect rendered BHA result pages and normalize runners
+backfill-bha    Resumably collect the structured BHA historical results feed
 enrich-weather Add historical Open-Meteo observations
 validate        Validate a normalized JSONL dataset and write a report
 ```
