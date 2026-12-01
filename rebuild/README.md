@@ -68,7 +68,7 @@ node src/cli.js backfill-bha \
 ```
 
 Reruns skip records already collected by this command. Records that originated in the legacy archive keep the same stable IDs and are upgraded in place, with legacy-only fields retained when the current feed does not expose an equivalent.
-The structured-feed collector spaces requests by at least one second and automatically backs off and retries when the source reports a rate limit.
+The structured-feed collector spaces requests by at least one second, pauses proactively before the observed sustained quota, and automatically takes a five-minute cooldown before retrying if the source reports a rate limit.
 
 ## Add historical weather
 

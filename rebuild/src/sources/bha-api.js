@@ -13,6 +13,10 @@ import { cleanText, parseDistanceMetres, parseFractionalOdds, parsePosition } fr
 
 const BHA_RESULTS_URL = "https://www.britishhorseracing.com/racing/results/";
 const BHA_API = "https://api09.horseracing.software/bha/v1";
+const API_WINDOW_MS = 5 * 60 * 1_000;
+const API_WINDOW_REQUESTS = 150;
+let apiWindowStartedAt = Date.now();
+let apiWindowRequests = 0;
 
 async function resolveBrowserExecutable() {
   const candidates = [
@@ -142,7 +146,7 @@ export function normalizeApiRace({ fixture, race, results, rawPath, collectedAt,
         display: cleanText(race.distanceText ?? race.rawDistanceText),
         metres: parseDistanceMetres(race.distanceText ?? race.rawDistanceText)
       },
-      going: cleanText(race.goingText ?? fixture.goingText),
+      going: cleanText(race.goingText ?? fixture.goingText ?? fixture.going),
       surface: cleanText(fixture.racingTrackType),
       race_class: race.raceClass == null ? null : String(race.raceClass),
       race_type: cleanText(race.raceCriteriaRaceType ?? race.animalType),
@@ -157,15 +161,32 @@ export function normalizeApiRace({ fixture, race, results, rawPath, collectedAt,
       winning_time: cleanText(race.winTime ?? winner?.finish_time)
     },
     runners,
-    weather: cleanText(fixture.weatherText)
-      ? { status: "source_report", provider: "bha", description: cleanText(fixture.weatherText) }
+    weather: cleanText(fixture.weatherText ?? fixture.weather)
+      ? { status: "source_report", provider: "bha", description: cleanText(fixture.weatherText ?? fixture.weather) }
       : existing?.weather ?? null
   };
+}
+
+async function paceApiWindow() {
+  const elapsed = Date.now() - apiWindowStartedAt;
+  if (elapsed >= API_WINDOW_MS) {
+    apiWindowStartedAt = Date.now();
+    apiWindowRequests = 0;
+  }
+  if (apiWindowRequests >= API_WINDOW_REQUESTS) {
+    const waitMs = Math.max(1_000, API_WINDOW_MS - elapsed);
+    console.log(`[BHA] planned quota cooldown for ${Math.ceil(waitMs / 1_000)}s`);
+    await sleep(waitMs);
+    apiWindowStartedAt = Date.now();
+    apiWindowRequests = 0;
+  }
+  apiWindowRequests += 1;
 }
 
 async function apiGet(page, url, apiDelayMs, attempts = 6) {
   let response;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    await paceApiWindow();
     response = await page.evaluate(async (requestUrl) => {
       const injector = window.angular?.element(document.body)?.injector();
       if (!injector) throw new Error("BHA Angular client is not available");
@@ -191,11 +212,15 @@ async function apiGet(page, url, apiDelayMs, attempts = 6) {
     const retryable = response.status === 429 || response.status >= 500;
     if (!retryable || attempt === attempts) break;
     const retryAfterMs = Number.parseInt(response.retryAfter, 10) * 1_000;
-    const backoffMs = Number.isFinite(retryAfterMs) && retryAfterMs > 0
-      ? retryAfterMs
+    const backoffMs = response.status === 429
+      ? Math.max(Number.isFinite(retryAfterMs) ? retryAfterMs : 0, API_WINDOW_MS)
       : Math.min(60_000, 10_000 * (2 ** (attempt - 1)));
     console.warn(`[BHA] API ${response.status}; retrying in ${Math.round(backoffMs / 1_000)}s (${attempt}/${attempts})`);
     await sleep(backoffMs);
+    if (response.status === 429) {
+      apiWindowStartedAt = Date.now();
+      apiWindowRequests = 0;
+    }
   }
 
   throw new Error(`BHA API ${response?.status} for ${url}: ${response?.data?.error ?? response?.message ?? "request failed"}`);
@@ -284,8 +309,7 @@ export async function backfillBhaApi({ from, to, outputRoot, apiDelayMs = 1_000,
             continue;
           }
 
-          const fixtureResponse = await apiGet(page, `${BHA_API}/fixtures/${fixtureYear}/${fixtureId}`, apiDelayMs);
-          const fixture = { ...fixtureSummary, ...(fixtureResponse.data?.[0] ?? fixtureResponse.data ?? {}) };
+          const fixture = fixtureSummary;
           const raw = { fixture, races, results: {} };
           const collectedAt = new Date().toISOString();
           for (const race of missing) {
