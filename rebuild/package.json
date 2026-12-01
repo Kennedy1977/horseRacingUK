@@ -1,0 +1,20 @@
+{
+  "name": "uk-racing-history-rebuild",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Data-first UK horse racing history collector",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "import:legacy": "node src/cli.js import-legacy --input ../_completed_data --output ./var",
+    "scrape:bha": "node src/cli.js scrape-bha",
+    "weather": "node src/cli.js enrich-weather",
+    "validate": "node src/cli.js validate --input ./var/normalized/races.jsonl",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "puppeteer-core": "^25.19.0"
+  }
+}
