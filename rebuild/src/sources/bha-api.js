@@ -13,10 +13,13 @@ import { cleanText, parseDistanceMetres, parseFractionalOdds, parsePosition } fr
 
 const BHA_RESULTS_URL = "https://www.britishhorseracing.com/racing/results/";
 const BHA_API = "https://api09.horseracing.software/bha/v1";
-const API_WINDOW_MS = 5 * 60 * 1_000;
-const API_WINDOW_REQUESTS = 150;
-let apiWindowStartedAt = Date.now();
-let apiWindowRequests = 0;
+
+class BhaRateLimitError extends Error {
+  constructor(url) {
+    super(`BHA API rate limit reached for ${url}`);
+    this.code = "BHA_RATE_LIMIT";
+  }
+}
 
 async function resolveBrowserExecutable() {
   const candidates = [
@@ -167,26 +170,9 @@ export function normalizeApiRace({ fixture, race, results, rawPath, collectedAt,
   };
 }
 
-async function paceApiWindow() {
-  const elapsed = Date.now() - apiWindowStartedAt;
-  if (elapsed >= API_WINDOW_MS) {
-    apiWindowStartedAt = Date.now();
-    apiWindowRequests = 0;
-  }
-  if (apiWindowRequests >= API_WINDOW_REQUESTS) {
-    const waitMs = Math.max(1_000, API_WINDOW_MS - elapsed);
-    console.log(`[BHA] planned quota cooldown for ${Math.ceil(waitMs / 1_000)}s`);
-    await sleep(waitMs);
-    apiWindowStartedAt = Date.now();
-    apiWindowRequests = 0;
-  }
-  apiWindowRequests += 1;
-}
-
 async function apiGet(page, url, apiDelayMs, attempts = 6) {
   let response;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    await paceApiWindow();
     response = await page.evaluate(async (requestUrl) => {
       const injector = window.angular?.element(document.body)?.injector();
       if (!injector) throw new Error("BHA Angular client is not available");
@@ -209,18 +195,13 @@ async function apiGet(page, url, apiDelayMs, attempts = 6) {
       return response.data;
     }
 
-    const retryable = response.status === 429 || response.status >= 500;
+    if (response.status === 429) throw new BhaRateLimitError(url);
+
+    const retryable = response.status >= 500;
     if (!retryable || attempt === attempts) break;
-    const retryAfterMs = Number.parseInt(response.retryAfter, 10) * 1_000;
-    const backoffMs = response.status === 429
-      ? Math.max(Number.isFinite(retryAfterMs) ? retryAfterMs : 0, API_WINDOW_MS)
-      : Math.min(60_000, 10_000 * (2 ** (attempt - 1)));
+    const backoffMs = Math.min(60_000, 10_000 * (2 ** (attempt - 1)));
     console.warn(`[BHA] API ${response.status}; retrying in ${Math.round(backoffMs / 1_000)}s (${attempt}/${attempts})`);
     await sleep(backoffMs);
-    if (response.status === 429) {
-      apiWindowStartedAt = Date.now();
-      apiWindowRequests = 0;
-    }
   }
 
   throw new Error(`BHA API ${response?.status} for ${url}: ${response?.data?.error ?? response?.message ?? "request failed"}`);
@@ -249,7 +230,13 @@ export async function backfillBhaApi({ from, to, outputRoot, apiDelayMs = 1_000,
   const outputPath = path.join(outputRoot, "normalized", "races.jsonl");
   const journalPath = path.join(outputRoot, "checkpoints", "bha-api.jsonl");
   const records = new Map((await readJsonl(outputPath)).map((record) => [record.record_id, record]));
-  for (const record of await readJsonl(journalPath)) records.set(record.record_id, record);
+  const recovered = await readJsonl(journalPath);
+  for (const record of recovered) records.set(record.record_id, record);
+  if (recovered.length) {
+    await writeJsonlAtomic(outputPath, records.values());
+    await clearFile(journalPath);
+    console.log(`[BHA] recovered ${recovered.length} journaled races into the canonical dataset`);
+  }
   const completedRefs = new Set([...records.values()]
     .filter((record) => record.source?.name === "bha_api")
     .map((record) => record.source.source_ref));
@@ -263,7 +250,7 @@ export async function backfillBhaApi({ from, to, outputRoot, apiDelayMs = 1_000,
   const startedAt = new Date().toISOString();
   const stats = { months_completed: 0, fixtures_attempted: 0, fixtures_completed: 0, races_collected: 0, races_skipped_existing: 0 };
   const failures = [];
-  let stop = false;
+  let stopReason = null;
   try {
     await page.goto(`${BHA_RESULTS_URL}#!?year=${from.slice(0, 4)}&month=${Number(from.slice(5, 7))}`, {
       waitUntil: "networkidle2",
@@ -272,12 +259,16 @@ export async function backfillBhaApi({ from, to, outputRoot, apiDelayMs = 1_000,
     await page.waitForFunction(() => Boolean(window.angular?.element(document.body)?.injector()), { timeout: 45_000 });
 
     for (const { year, month } of monthsBetween(from, to)) {
-      if (stop) break;
+      if (stopReason) break;
       console.log(`[BHA] ${year}-${String(month).padStart(2, "0")}: discovering fixtures`);
       let monthListing;
       try {
         monthListing = await listMonthFixtures(page, year, month, apiDelayMs);
       } catch (error) {
+        if (error.code === "BHA_RATE_LIMIT") {
+          stopReason = "source_rate_limit";
+          break;
+        }
         failures.push({ year, month, error: error.message });
         continue;
       }
@@ -294,7 +285,7 @@ export async function backfillBhaApi({ from, to, outputRoot, apiDelayMs = 1_000,
 
       for (const fixtureSummary of fixtures) {
         if (maxMeetings != null && stats.fixtures_attempted >= maxMeetings) {
-          stop = true;
+          stopReason = "max_meetings";
           break;
         }
         stats.fixtures_attempted += 1;
@@ -349,15 +340,20 @@ export async function backfillBhaApi({ from, to, outputRoot, apiDelayMs = 1_000,
             console.log(`[BHA] fixtures ${stats.fixtures_completed}, races ${stats.races_collected}, failures ${failures.length}`);
           }
         } catch (error) {
+          if (error.code === "BHA_RATE_LIMIT") {
+            stopReason = "source_rate_limit";
+            break;
+          }
           failures.push({ fixture_year: fixtureYear, fixture_id: fixtureId, date: fixtureSummary.fixtureDate, error: error.message });
         }
       }
 
       await writeJsonlAtomic(outputPath, records.values());
       await clearFile(journalPath);
-      stats.months_completed += 1;
+      if (!stopReason) stats.months_completed += 1;
       const checkpoint = {
         command: "backfill-bha-api",
+        status: stopReason ?? "running",
         started_at: startedAt,
         checkpointed_at: new Date().toISOString(),
         date_range: { from, to },
@@ -368,10 +364,12 @@ export async function backfillBhaApi({ from, to, outputRoot, apiDelayMs = 1_000,
         failures
       };
       await writeJsonAtomic(path.join(outputRoot, "manifests", "bha-api-checkpoint.json"), checkpoint);
+      if (stopReason) break;
     }
 
     const manifest = {
       command: "backfill-bha-api",
+      status: stopReason ?? (failures.length ? "complete_with_failures" : "complete"),
       started_at: startedAt,
       completed_at: new Date().toISOString(),
       date_range: { from, to },
